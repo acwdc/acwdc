@@ -1,0 +1,174 @@
+name: TLA model checks
+on:
+  push:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Discover tracked models
+        id: models
+        run: |
+          python3 -I - <<'PY'
+          import os, subprocess
+          paths = set(subprocess.check_output(["git", "ls-tree", "-rz", "--name-only", "HEAD"]).split(b"\0"))
+          models = [p for p in paths if p.endswith((b".tla.ts", b".tla.js")) or
+                    (p.endswith(b".tla") and p[:-4] + b".cfg" in paths)]
+          message = f"Found {len(models)} TLA models." if models else "No TLA coverage. Add a tracked *.tla.ts, *.tla.js or paired .tla/.cfg model."
+          print(message if models else "::warning::" + message)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(message, file=summary)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("found=" + str(bool(models)).lower(), file=output)
+          PY
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.models.outputs.found == 'true'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check committed models with TLA-ts
+        if: steps.models.outputs.found == 'true'
+        run: |
+          tools="$(mktemp -d)"
+          cd "$tools"
+          cat > package.json <<'JSON'
+          {"private":true,"dependencies":{"tla":"0.0.34"}}
+          JSON
+          cat > package-lock.json <<'JSON'
+          {
+            "name": "tla",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+              "": {
+                "dependencies": {
+                  "tla": "0.0.34"
+                }
+              },
+              "node_modules/@typescript/old": {
+                "name": "typescript",
+                "version": "6.0.3",
+                "resolved": "https://registry.npmjs.org/typescript/-/typescript-6.0.3.tgz",
+                "integrity": "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==",
+                "license": "Apache-2.0",
+                "bin": {
+                  "tsc": "bin/tsc",
+                  "tsserver": "bin/tsserver"
+                },
+                "engines": {
+                  "node": ">=14.17"
+                }
+              },
+              "node_modules/@typescript/typescript6": {
+                "version": "6.0.2",
+                "resolved": "https://registry.npmjs.org/@typescript/typescript6/-/typescript6-6.0.2.tgz",
+                "integrity": "sha512-mbCddXd+jm7hfx7w2YU64/Av4/NqqeG3GoRZgxPcgoTxYjhrcfJRw9ULch71SS4G+Q3bOXFhRvPqjguN0Hyp5w==",
+                "license": "Apache-2.0",
+                "dependencies": {
+                  "@typescript/old": "npm:typescript@^6"
+                },
+                "bin": {
+                  "tsc6": "bin/tsc6"
+                }
+              },
+              "node_modules/tla": {
+                "version": "0.0.34",
+                "resolved": "https://registry.npmjs.org/tla/-/tla-0.0.34.tgz",
+                "integrity": "sha512-RmXWAte/Nxt4kvmAYfGrncbWDurmY74Fj9TFmsav4WtW4qMwDPOS1Uatcy+n2Z8ZDVisxKcjAEHvGPUQ0nd3Xg==",
+                "license": "MIT",
+                "dependencies": {
+                  "@typescript/typescript6": "6.0.2"
+                },
+                "bin": {
+                  "tla": "dist/cli.js"
+                }
+              }
+            }
+          }
+          JSON
+          npm ci --ignore-scripts --no-audit --no-fund
+          cat > gate.py <<'PY'
+          """Check tracked models at each pushed tip, never the dirty working tree."""
+          import os, re, subprocess as sp, tempfile
+          from pathlib import Path, PurePosixPath
+
+          ROOT = Path(__file__).resolve().parent
+          CLI = ROOT / "node_modules/tla/dist/cli.js"
+          NODE = "node"
+          LIMIT = 256 * 1024 * 1024
+
+          def git(*args):
+              return sp.check_output(["git", "--no-replace-objects", *args])
+
+          def models_at(oid):
+              entries = {}
+              for entry in git("ls-tree", "-rz", oid).split(b"\0"):
+                  if not entry:
+                      continue
+                  meta, name = entry.split(b"\t", 1)
+                  mode, kind, blob = meta.decode().split()
+                  path = os.fsdecode(name)
+                  if kind == "blob" and path.endswith((".ts",".tsx",".js",".jsx",".mjs",".cjs",".mts",".cts",".json",".tla",".cfg")):
+                      entries[path] = (mode, blob)
+              models = sorted(p for p in entries if p.endswith((".tla.ts",".tla.js")) or
+                              (p.endswith(".tla") and p[:-4]+".cfg" in entries))
+              print("[tla]", oid[:12], len(models), "models", flush=True)
+              if not models:
+                  print("[tla] WARNING: no coverage. Add *.tla.ts, *.tla.js or paired .tla/.cfg.", flush=True)
+                  return
+              with tempfile.TemporaryDirectory(prefix="tla-check-") as tmp:
+                  root = Path(tmp)
+                  # Extract regular source blobs only. No checkout filters, symlinks or package scripts.
+                  with tempfile.TemporaryFile() as batch:
+                      for mode, blob in entries.values():
+                          batch.write((blob+"\n").encode())
+                      batch.seek(0)
+                      proc = sp.Popen(["git","--no-replace-objects","cat-file","--batch"], stdin=batch, stdout=sp.PIPE)
+                      try:
+                          total = 0
+                          for path, (mode, blob) in entries.items():
+                              key, kind, size = proc.stdout.readline().decode().split()
+                              total += int(size)
+                              if total > LIMIT or key != blob or kind != "blob":
+                                  raise ValueError("Invalid snapshot or source exceeds 256 MiB")
+                              parts = PurePosixPath(path).parts
+                              if mode not in ("100644","100755") or ".." in parts or path.startswith("/") or re.search(r"[:\\\x00-\x1f]", path):
+                                  raise ValueError("Unsupported source path or link: "+repr(path))
+                              dest = root.joinpath(*parts)
+                              dest.parent.mkdir(parents=True, exist_ok=True)
+                              with dest.open("xb") as f:
+                                  f.write(proc.stdout.read(int(size)))
+                              if proc.stdout.read(1) != b"\n":
+                                  raise ValueError("Truncated snapshot")
+                          if proc.wait():
+                              raise ValueError("Snapshot failed")
+                      finally:
+                          if proc.poll() is None:
+                              proc.kill()
+                              proc.wait()
+                  for model in models:
+                      print("[tla] checking", repr(model), flush=True)
+                      cmd = [NODE, str(CLI), str(root/model)]
+                      if model.endswith(".tla"):
+                          cmd.extend(["-config", str((root/model).with_suffix(".cfg")), "-noTE"])
+                      result = sp.run(cmd, cwd=root, stdin=sp.DEVNULL, stdout=sp.PIPE,
+                                      stderr=sp.STDOUT, timeout=120, encoding="utf-8", errors="replace")
+                      output = result.stdout
+                      print(output, flush=True)
+                      if result.returncode or re.search(r"tla-ts (calls no|checks \d+ of|skips)|incomplete search",output,re.I) or "Model checking completed. No error has been found" not in output or "0 states left on queue" not in output:
+                          raise SystemExit("[tla] Blocked: violation, skipped coverage or incomplete check (exit %d)" % result.returncode)
+
+          models_at(git("rev-parse","HEAD").decode().strip())
+          PY
+          cd "$GITHUB_WORKSPACE"
+          python3 -I "$tools/gate.py" --ci
